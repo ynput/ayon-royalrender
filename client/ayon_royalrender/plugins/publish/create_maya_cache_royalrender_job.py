@@ -2,9 +2,6 @@
 """Submitting render job to RoyalRender."""
 import os
 
-from maya import cmds
-from maya.OpenMaya import MGlobal  # noqa: F401
-
 from ayon_royalrender import lib
 
 
@@ -15,6 +12,8 @@ class CreateMayaCacheRoyalRenderJob(lib.BaseCreateRoyalRenderJob):
     targets = ["local"]
 
     def update_job_with_host_specific(self, instance, job):
+        from maya.OpenMaya import MGlobal
+
         job.Software = "Maya"
         job.Renderer = "RemotePublish"
         job.Version = "{0:.2f}".format(MGlobal.apiVersion() / 10000)
@@ -27,6 +26,8 @@ class CreateMayaCacheRoyalRenderJob(lib.BaseCreateRoyalRenderJob):
 
     def process(self, instance):
         """Plugin entry point."""
+        from maya import cmds
+
         if not instance.data.get("farm"):
             self.log.info("Skipping local instance.")
             return
