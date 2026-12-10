@@ -70,7 +70,7 @@ class SubmitJobsToRoyalRender(pyblish.api.ContextPlugin):
                 job.WaitForPreIDs.append(idx_pre_id - 1)
                 # adjust rr pre id for publish job
                 if job.SceneName.endswith("metadata.json"):
-                    idx_pre_id =+ 10
+                    idx_pre_id += 10
             idx_pre_id += 1
 
         submission = rrApi.create_submission(
