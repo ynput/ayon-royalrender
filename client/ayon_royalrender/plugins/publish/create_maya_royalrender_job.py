@@ -2,8 +2,6 @@
 """Submitting render job to RoyalRender."""
 import os
 
-from maya.OpenMaya import MGlobal  # noqa: F401
-
 from ayon_royalrender import lib
 from ayon_core.pipeline.farm.tools import iter_expected_files
 
@@ -15,6 +13,8 @@ class CreateMayaRoyalRenderJob(lib.BaseCreateRoyalRenderJob):
     targets = ["local"]
 
     def update_job_with_host_specific(self, instance, job):
+        from maya.OpenMaya import MGlobal
+
         job.Software = "Maya"
         job.Renderer = "arnold-maya"
         job.Version = "{0:.2f}".format(MGlobal.apiVersion() / 10000)
