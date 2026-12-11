@@ -58,7 +58,7 @@ class CreatePublishRoyalRenderJob(pyblish.api.InstancePlugin,
     }
 
     # list of family names to transfer to new family if present
-    families_transfer = ["render3d", "render2d", "ftrack", "slate"]
+    families_transfer = ["render3d", "render2d", "slate"]
 
     priority = 50
 
