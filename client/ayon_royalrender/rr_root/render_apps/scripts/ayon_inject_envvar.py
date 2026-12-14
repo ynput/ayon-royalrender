@@ -5,6 +5,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 import platform
 
 mod_dir = os.path.join(os.environ["RR_ROOT"], "SDK", "External", "Python")
@@ -30,7 +32,9 @@ class InjectEnvironment:
 
     Render job already points to non-existent location which got filled only
     by this process. (Couldn't figure way how to attach new file to existing
-    job.)
+    job.) The location is passed as 'filepath' argument, its '.allos'
+    extension is replaced by '.bat' or '.sh'. It should be local to the
+    render node, so workers of a job don't overwrite each other's file.
 
     Expected set environments on RR worker:
     - AYON_SERVER_URL
@@ -62,6 +66,7 @@ class InjectEnvironment:
     def __init__(self):
         self.meta_dir = None
         self.job_id = None
+        self.script_path = None
         self.tcp = self.tcp_connect()
         self.job = self._get_job()
         self.job_envs = self._get_job_environments()
@@ -95,7 +100,7 @@ class InjectEnvironment:
 
         extracted_env = self._get_environments(executable, context)
 
-        rrEnv_path = self._create_rrEnv(meta_dir, extracted_env)
+        rrEnv_path = self._create_rrEnv(self.script_path, extracted_env)
         print(f"Ayon job environment exported to rrEnv file:\n{rrEnv_path}")
         logs.append(f"InjectEnvironment ending, rrEnv file {rrEnv_path}")
 
@@ -148,6 +153,7 @@ class InjectEnvironment:
         job = self.tcp.jobs.getJobSend(jid)
         self.tcp.jobs.setPathTargetOS(job.sceneOS)
         self.job_id = jid
+        self.script_path = args.filepath
 
         return job
 
@@ -259,8 +265,17 @@ class InjectEnvironment:
                 )
             )
 
-    def _create_rrEnv(self, meta_dir, extracted_env):
-        """Create rrEnv.rrEnv file in metadata folder that render job points"""
+    def _create_rrEnv(self, script_path, extracted_env):
+        """Create script setting environments the render job executes.
+
+        Args:
+            script_path (str): Path the render job executes, its extension
+                is replaced by the one of the current OS.
+            extracted_env (dict[str, str]): Environments to set.
+
+        Returns:
+            str: Path of the created script.
+        """
         filter_out = os.environ.get("AYON_FILTER_ENVIRONMENTS")
         filter_envs = set()
         if filter_out:
@@ -288,12 +303,38 @@ class InjectEnvironment:
             line = f"{env_command} {key}={value}"
             lines.append(line)
 
-        rrenv_path = os.path.join(meta_dir, f"rrEnv.{ext}")
+        rrenv_path = os.path.normpath(
+            f"{os.path.splitext(script_path)[0]}.{ext}"
+        )
+        # Written aside and moved in place, so a worker of the same job
+        # never executes a file another one is just writing
+        temp_path = f"{rrenv_path}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(temp_path, "w") as fp:
+                fp.writelines(s + "\n" for s in lines)
+            _replace_file(temp_path, rrenv_path)
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
 
-        with open(rrenv_path, "w") as fp:
-            fp.writelines(s + "\n" for s in lines)
+        return rrenv_path
 
-        return os.path.normpath(rrenv_path)
+
+def _replace_file(src, dst, attempts=10, delay=0.2):
+    """Atomically replace 'dst' with 'src'.
+
+    Windows refuses to replace a file another process has open, e.g. while
+    another worker on the same machine executes it, so it is retried.
+    """
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+
 
 # TODO move to Settings
 env_denied_windows: set[str] = {

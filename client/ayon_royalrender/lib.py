@@ -216,7 +216,8 @@ class BaseCreateRoyalRenderJob(
         environment = RREnvList(**environment)
         environment_serialized = environment.serialize()
 
-        exported_env_script_path = f"{render_dir}/rrEnv.allos"
+        # Local to the render node, workers of the job must not share it
+        exported_env_script_path = "<rrLocalTemp>/ayon_rrEnv_<JID>.allos"
         environment_serialized += rf'~~~[exec] "<rrLocalBin><OsxApp rrPythonconsole>"  <rrLocalRenderScripts>ayon_inject_envvar.py -jid <JID> {exported_env_script_path}'
         environment_serialized += rf'~~~[exec] {exported_env_script_path}'
 
