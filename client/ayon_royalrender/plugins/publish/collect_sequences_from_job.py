@@ -164,8 +164,6 @@ class CollectSequencesFromJob(pyblish.api.ContextPlugin):
             families = data.get("families", ["render"])
             if "render" not in families:
                 families.append("render")
-            if "ftrack" not in families:
-                families.append("ftrack")
             if "review" not in families and self.review:
                 self.log.info("attaching review")
                 families.append("review")
