@@ -1,11 +1,12 @@
 import argparse
-import json
+import getpass
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
-from datetime import datetime
 import platform
 
 mod_dir = os.path.join(os.environ["RR_ROOT"], "SDK", "External", "Python")
@@ -13,6 +14,8 @@ if mod_dir not in sys.path:
     sys.path.append(mod_dir)
 import rr_python_utils.connection as rr_connect  # noqa: E402
 import rrJob  # noqa: E402
+
+import ayon_env_cache  # noqa: E402
 
 logs = []
 
@@ -29,7 +32,9 @@ class InjectEnvironment:
 
     Render job already points to non-existent location which got filled only
     by this process. (Couldn't figure way how to attach new file to existing
-    job.)
+    job.) The location is passed as 'filepath' argument, its '.allos'
+    extension is replaced by '.bat' or '.sh'. It should be local to the
+    render node, so workers of a job don't overwrite each other's file.
 
     Expected set environments on RR worker:
     - AYON_SERVER_URL
@@ -39,6 +44,16 @@ class InjectEnvironment:
     and to be accessible from there as there it is required for publish jobs).
     - AYON_FILTER_ENVIRONMENTS - potential black list of unwanted environment
     variables (separated by ';') - will be filtered out from created .rrEnv.
+    - AYON_SITE_ID - optional, enables sharing of extracted environments
+    between workers of a job with the same site id, user and OS. Only one
+    of them runs the extraction, the others reuse its result from
+    '.ayon_env_cache' folder in the job's image directory.
+
+    Optional job environments:
+    - AYON_EXTRACT_ENVIRONMENT_TIMEOUT - seconds a worker waits for another
+    one to extract the shared environments (default 60).
+    - AYON_ENV_CACHE_PER_HOST - share extracted environments only on the
+    same host, e.g. for host specific environments.
 
     Ayon submission job must be adding this line to .xml submission file:
     <SubmitterParameter>PPAyoninjectenvvar=1~1</SubmitterParameter>
@@ -50,8 +65,11 @@ class InjectEnvironment:
 
     def __init__(self):
         self.meta_dir = None
+        self.job_id = None
+        self.script_path = None
         self.tcp = self.tcp_connect()
         self.job = self._get_job()
+        self.job_envs = self._get_job_environments()
 
     def tcp_connect(self):
         tcp = rr_connect.server_connect(user_name=None)
@@ -66,9 +84,8 @@ class InjectEnvironment:
         logs.append("InjectEnvironment starting")
         meta_dir = self._get_metadata_dir()
         self.meta_dir = meta_dir
-        envs = self._get_job_environments()
 
-        if not envs.get("AYON_RENDER_JOB"):
+        if not self.job_envs.get("AYON_RENDER_JOB"):
             logs.append("Not a ayon render job, skipping.")
             return
 
@@ -81,9 +98,9 @@ class InjectEnvironment:
 
         logs.append("executable {}".format(executable))
 
-        extracted_env = self._extract_environments(executable, context)
+        extracted_env = self._get_environments(executable, context)
 
-        rrEnv_path = self._create_rrEnv(meta_dir, extracted_env)
+        rrEnv_path = self._create_rrEnv(self.script_path, extracted_env)
         print(f"Ayon job environment exported to rrEnv file:\n{rrEnv_path}")
         logs.append(f"InjectEnvironment ending, rrEnv file {rrEnv_path}")
 
@@ -109,7 +126,7 @@ class InjectEnvironment:
             raise RuntimeError(msg)
 
     def _get_context(self):
-        envs = self._get_job_environments()
+        envs = self.job_envs
         return {
             "project": envs["AYON_PROJECT_NAME"],
             "folder": envs["AYON_FOLDER_PATH"],
@@ -135,6 +152,8 @@ class InjectEnvironment:
             raise RuntimeError(msg)
         job = self.tcp.jobs.getJobSend(jid)
         self.tcp.jobs.setPathTargetOS(job.sceneOS)
+        self.job_id = jid
+        self.script_path = args.filepath
 
         return job
 
@@ -144,8 +163,7 @@ class InjectEnvironment:
         It seems that it is not possible to query "rrEnvList" on job directly,
         it must be parsed from .json document.
         """
-        job = self._get_job()
-        env_list = job.customData_Str("rrEnvList")
+        env_list = self.job.customData_Str("rrEnvList")
         envs = {}
         for env in env_list.split("~~~"):
             if "=" in env:
@@ -160,29 +178,60 @@ class InjectEnvironment:
 
     def _get_launch_environments(self):
         """Enhances environemnt with required for Ayon to be launched."""
-        job_envs = self._get_job_environments()
         ayon_environment = {
             "AYON_SERVER_URL": os.environ["AYON_SERVER_URL"],
             "AYON_API_KEY": os.environ["AYON_API_KEY"],
-            "AYON_BUNDLE_NAME": job_envs["AYON_BUNDLE_NAME"],
+            "AYON_BUNDLE_NAME": self.job_envs["AYON_BUNDLE_NAME"],
         }
         logs.append("Ayon launch environments:: {}".format(ayon_environment))
         environment = os.environ.copy()
         environment.update(ayon_environment)
         return environment
 
-    def _get_export_path(self):
-        """Returns unique path with extracted env variables from Ayon."""
-        temp_file_name = "{}_{}.json".format(
-            datetime.utcnow().strftime("%Y%m%d%H%M%S%f"), str(uuid.uuid1())
-        )
-        export_url = os.path.join(tempfile.gettempdir(), temp_file_name)
-        return export_url
+    def _get_shared_env_group(self):
+        """Group of workers sharing extracted environments of the job.
 
-    def _extract_environments(self, executable, context):
-        # tempfile.TemporaryFile cannot be used because of locking
-        export_path = self._get_export_path()
+        Returns:
+            Optional[str]: Group identifier, 'None' when 'AYON_SITE_ID' is not
+                set on the worker and the environments are not shared.
+        """
+        site_id = os.environ.get("AYON_SITE_ID")
+        if not site_id:
+            return None
 
+        parts = [site_id, getpass.getuser(), platform.system().lower()]
+        if self.job_envs.get("AYON_ENV_CACHE_PER_HOST"):
+            parts.append(socket.gethostname())
+        return ayon_env_cache.get_shared_env_group(*parts)
+
+    def _get_environments(self, executable, context):
+        """Get environments extracted by this or another worker of the job."""
+        def extract_to(export_path):
+            self._extract_environments(executable, context, export_path)
+
+        contents = None
+        shared_env_group = self._get_shared_env_group()
+        if shared_env_group:
+            logs.append("Caching of environment file will be used.")
+            export_path = ayon_env_cache.get_env_cache_path(
+                self.meta_dir, str(self.job_id), shared_env_group
+            )
+            if export_path:
+                timeout = ayon_env_cache.get_env_cache_timeout(
+                    self.job_envs.get("AYON_EXTRACT_ENVIRONMENT_TIMEOUT")
+                )
+                contents = ayon_env_cache.get_shared_environments(
+                    export_path, timeout, extract_to
+                )
+                logs.append(f"Shared environment file: {export_path}")
+
+        if contents is None:
+            # Caching is disabled or the shared cache could not be used,
+            # which must not fail the job.
+            contents = ayon_env_cache.extract_private_environments(extract_to)
+        return contents
+
+    def _extract_environments(self, executable, context, export_path):
         args = [
             executable,
             "--headless",
@@ -207,16 +256,26 @@ class InjectEnvironment:
         )
         output, error = proc.communicate()
 
-        if not os.path.exists(export_path):
+        if proc.returncode != 0 or not os.path.exists(export_path):
             logs.append("output::{}".format(output))
             logs.append("error::{}".format(error))
-            raise RuntimeError("Extract failed with {}".format(error))
+            raise RuntimeError(
+                "Extract failed with exit code {}: {}".format(
+                    proc.returncode, error
+                )
+            )
 
-        with open(export_path) as json_file:
-            return json.load(json_file)
+    def _create_rrEnv(self, script_path, extracted_env):
+        """Create script setting environments the render job executes.
 
-    def _create_rrEnv(self, meta_dir, extracted_env):
-        """Create rrEnv.rrEnv file in metadata folder that render job points"""
+        Args:
+            script_path (str): Path the render job executes, its extension
+                is replaced by the one of the current OS.
+            extracted_env (dict[str, str]): Environments to set.
+
+        Returns:
+            str: Path of the created script.
+        """
         filter_out = os.environ.get("AYON_FILTER_ENVIRONMENTS")
         filter_envs = set()
         if filter_out:
@@ -244,12 +303,38 @@ class InjectEnvironment:
             line = f"{env_command} {key}={value}"
             lines.append(line)
 
-        rrenv_path = os.path.join(meta_dir, f"rrEnv.{ext}")
+        rrenv_path = os.path.normpath(
+            f"{os.path.splitext(script_path)[0]}.{ext}"
+        )
+        # Written aside and moved in place, so a worker of the same job
+        # never executes a file another one is just writing
+        temp_path = f"{rrenv_path}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(temp_path, "w") as fp:
+                fp.writelines(s + "\n" for s in lines)
+            _replace_file(temp_path, rrenv_path)
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
 
-        with open(rrenv_path, "w") as fp:
-            fp.writelines(s + "\n" for s in lines)
+        return rrenv_path
 
-        return os.path.normpath(rrenv_path)
+
+def _replace_file(src, dst, attempts=10, delay=0.2):
+    """Atomically replace 'dst' with 'src'.
+
+    Windows refuses to replace a file another process has open, e.g. while
+    another worker on the same machine executes it, so it is retried.
+    """
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+
 
 # TODO move to Settings
 env_denied_windows: set[str] = {
